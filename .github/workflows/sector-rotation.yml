@@ -15,6 +15,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: sector-rotation-main
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -23,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Read the latest main after acquiring the concurrency slot.
+          ref: main
 
       - uses: actions/setup-python@v5
         with:
