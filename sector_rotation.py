@@ -8,6 +8,7 @@ Last triggered: 2026-05-06
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -52,10 +53,52 @@ BENCHMARK = "SPY"
 def fetch_prices(tickers: list[str], period: str = "1y") -> pd.DataFrame:
     """Download adjusted close prices for all tickers in one batch."""
     raw = yf.download(tickers, period=period, auto_adjust=True, progress=False)
+    if raw.empty:
+        return pd.DataFrame()
     if isinstance(raw.columns, pd.MultiIndex):
         prices = raw["Close"]
     else:
         prices = raw[["Close"]].rename(columns={"Close": tickers[0]})
+    return prices
+
+
+def has_required_prices(prices: pd.DataFrame, ticker: str, lookback: int) -> bool:
+    """Require valid prices at both ends of the ranking window."""
+    if ticker not in prices.columns or len(prices) <= lookback:
+        return False
+    try:
+        endpoints = (prices[ticker].iloc[-1], prices[ticker].iloc[-(lookback + 1)])
+        return all(pd.notna(value) and math.isfinite(float(value)) and value > 0
+                   for value in endpoints)
+    except (TypeError, ValueError):
+        return False
+
+
+def fetch_complete_prices(tickers: list[str], lookback: int) -> pd.DataFrame:
+    """Retry incomplete symbols individually; never publish partial rankings."""
+    try:
+        prices = fetch_prices(tickers)
+    except Exception as exc:
+        print(f"  Batch download failed: {exc}")
+        prices = pd.DataFrame()
+    for ticker in tickers:
+        if has_required_prices(prices, ticker, lookback):
+            continue
+        print(f"  Retrying incomplete prices for {ticker}")
+        try:
+            retry = fetch_prices([ticker])
+            if ticker in retry.columns:
+                # Preserve the combined trading calendar when aligning retries.
+                prices = prices.drop(columns=[ticker], errors="ignore").join(
+                    retry[[ticker]], how="outer"
+                ).sort_index()
+        except Exception as exc:
+            print(f"  Retry failed for {ticker}: {exc}")
+    missing = [ticker for ticker in tickers
+               if not has_required_prices(prices, ticker, lookback)]
+    if missing:
+        raise RuntimeError("Incomplete ranking prices; keeping previous snapshot: "
+                           + ", ".join(missing))
     return prices
 
 
@@ -180,7 +223,7 @@ def build_dashboard(
 ) -> tuple:
     """Fetch data, compute metrics for all lookback periods."""
     tickers = [BENCHMARK] + [t for t, _ in ETFS]
-    prices = fetch_prices(tickers)
+    prices = fetch_complete_prices(tickers, perf_lookback)
 
     # Compute perf for all lookback windows
     all_perfs = {}
