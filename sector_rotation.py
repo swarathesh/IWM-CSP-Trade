@@ -253,6 +253,125 @@ LOOKBACKS = {
 ML_LOOKBACK = LOOKBACKS["3M"]
 
 
+
+# A forecast is about tomorrow's 63-session ranking, not tomorrow's return.
+REPLAY_WINDOW = 63
+MIN_SCENARIOS = 42
+TEST_SESSIONS = 126
+
+
+def _replay_next_leader(history: np.ndarray):
+    """Count winners after replaying past *joint* daily ETF moves.
+
+    The last row is the forecast origin. Next session's denominator is
+    already known: the close 62 sessions before the origin. SPY subtracts
+    the same return from every ETF, so it cannot change the winner.
+    """
+    if len(history) <= max(ML_LOOKBACK, REPLAY_WINDOW) or not history.shape[1]:
+        return None
+    if not np.isfinite(history[[-1, -ML_LOOKBACK, -ML_LOOKBACK - 1]]).all():
+        return None
+    recent = history[-REPLAY_WINDOW - 1:]
+    moves = recent[1:] / recent[:-1]
+    # Keep the same dates across ETFs, never combine unrelated shocks.
+    moves = moves[np.isfinite(moves).all(axis=1)]
+    if len(moves) < MIN_SCENARIOS:
+        return None
+    base = history[-1] / history[-ML_LOOKBACK]
+    winners = (base * moves).argmax(axis=1)
+    return np.bincount(winners, minlength=history.shape[1])
+
+
+def _markov_forecast(leaders: np.ndarray, size: int):
+    """Replay the original transition model without reading live state."""
+    counts = {}
+    global_counts = {}
+    for src, dst in zip(leaders[:-1], leaders[1:]):
+        if src < 0 or dst < 0:
+            continue
+        global_counts[dst] = global_counts.get(dst, 0) + 1
+        if src == leaders[-1]:
+            counts[dst] = counts.get(dst, 0) + 1
+    row = counts or global_counts
+    if not row:
+        return None
+    probs = np.zeros(size)
+    for dst, count in row.items():
+        probs[dst] = count / sum(row.values())
+    # Stable tie break matches insertion order of the original dictionary.
+    return max(row, key=row.get), probs
+
+
+def _forecast_inputs(prices: pd.DataFrame):
+    symbols = [t for t, _ in ETFS]
+    values = prices.reindex(columns=symbols).to_numpy(dtype=float, copy=True)
+    values[~np.isfinite(values) | (values <= 0)] = np.nan
+    return symbols, values
+
+
+def evaluate_leaders(prices: pd.DataFrame) -> dict:
+    """Score rolling one-session forecasts on identical dates for all methods.
+
+    Use each prefix independently. Never seed a backtest from the saved state,
+    which contains transitions from the end of the evaluation period.
+    """
+    symbols, values = _forecast_inputs(prices)
+    first = ML_LOOKBACK
+    if not symbols or len(values) < first + 3:
+        return {"samples": 0}
+    if not prices.index.is_unique or not prices.index.is_monotonic_increasing:
+        raise ValueError("Forecast dates must be unique and increasing")
+    ratios = values[first:] / values[:-first]
+    leaders = np.full(len(values), -1, dtype=int)
+    valid = np.isfinite(ratios).any(axis=1)
+    leaders[first:][valid] = np.nanargmax(ratios[valid], axis=1)
+    complete = np.isfinite(ratios).all(axis=1)
+    one_hot = np.eye(len(symbols))
+    dates = []
+    rotations = 0
+    metrics = {
+        name: {"hits": 0, "brier": 0.0, "correct_rotations": 0, "false_rotations": 0}
+        for name in ("repeat", "markov", "unchanged_prices", "replay")
+    }
+
+    for target in range(max(first + 2, len(values) - TEST_SESSIONS), len(values)):
+        history = values[:target]
+        votes = _replay_next_leader(history)
+        if votes is None or not complete[target - first]:
+            continue
+        # As for a fresh dashboard run, allow one year of prices for Markov.
+        start = max(first, target - LOOKBACKS["1Y"] + first)
+        markov = _markov_forecast(leaders[start:target], len(symbols))
+        if markov is None:
+            continue
+        current = leaders[target - 1]
+        unchanged = (history[-1] / history[-first]).argmax()
+        predictions = {
+            "repeat": (current, one_hot[current]),
+            "markov": markov,
+            "unchanged_prices": (unchanged, one_hot[unchanged]),
+            "replay": (votes.argmax(), votes / votes.sum()),
+        }
+        actual = leaders[target]
+        dates.append(prices.index[target].date().isoformat())
+        rotations += int(current != actual)
+        for name, (pick, probabilities) in predictions.items():
+            score = metrics[name]
+            score["hits"] += int(pick == actual)
+            score["brier"] += float(np.sum((probabilities - one_hot[actual]) ** 2))
+            score["correct_rotations"] += int(pick != current and pick == actual)
+            score["false_rotations"] += int(pick != current and actual == current)
+
+    if not dates:
+        return {"samples": 0}
+    for score in metrics.values():
+        score["brier"] = round(score["brier"] / len(dates), 6)
+    return {
+        "samples": len(dates), "first": dates[0], "last": dates[-1],
+        "rotations": rotations, "methods": metrics,
+    }
+
+
 def _build_leader_history(
     prices: pd.DataFrame,
     benchmark_col: str,
@@ -429,6 +548,7 @@ def build_dashboard(
         prices.tail(LOOKBACKS["1Y"]), BENCHMARK, perf_lookback=ML_LOOKBACK
     )
     ml_prediction = _estimate_next_sector(leader_history, MODEL_STATE_PATH)
+    ml_prediction["evaluation"] = evaluate_leaders(prices)
 
     rows = []
     for ticker, sector in ETFS:
@@ -607,6 +727,7 @@ def main():
     )
 
     print_table(df, spy_perfs, sort_label)
+    print("  Walk-forward results", json.dumps(ml_prediction["evaluation"]))
     if ml_prediction.get("status") == "ok":
         next_pick = ml_prediction.get("predicted_next", {})
         current = ml_prediction.get("current_leader", {})
