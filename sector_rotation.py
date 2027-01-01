@@ -82,6 +82,38 @@ def has_required_prices(prices: pd.DataFrame, ticker: str, lookback: int) -> boo
         return False
 
 
+def _retry_missing_closes(prices: pd.DataFrame, tickers: list[str]) -> pd.DataFrame:
+    """Recover a blank final close without changing the trading calendar."""
+    if prices.empty:
+        return prices
+    date = prices.index[-1]
+    missing = [
+        t for t in tickers
+        if t in prices and pd.isna(prices.at[date, t]) and prices[t].notna().any()
+    ]
+    if not missing:
+        return prices
+
+    # Yahoo can return a dated row with volume but blank closes in multi-day
+    # history. Its one-day response can already have the same session's close.
+    try:
+        latest = fetch_prices(missing, period="1d")
+    except Exception as exc:
+        print(f"  Single-day close retry failed: {exc}")
+        return prices
+    if date not in latest.index or not latest.index.is_unique:
+        return prices
+
+    recovered = pd.to_numeric(latest.loc[date].reindex(missing), errors="coerce")
+    recovered = recovered[(recovered > 0) & np.isfinite(recovered)]
+    if recovered.empty:
+        return prices
+    print(f"  Recovered {len(recovered)} same-session closes for {date}.")
+    result = prices.copy()
+    result.loc[date, recovered.index] = recovered
+    return result
+
+
 def fetch_complete_prices(tickers: list[str], lookback: int) -> pd.DataFrame:
     """Retry incomplete symbols individually; never publish partial rankings."""
     try:
@@ -89,6 +121,7 @@ def fetch_complete_prices(tickers: list[str], lookback: int) -> pd.DataFrame:
     except Exception as exc:
         print(f"  Batch download failed: {exc}")
         prices = pd.DataFrame()
+    prices = _retry_missing_closes(prices, tickers)
     for ticker in tickers:
         if has_required_prices(prices, ticker, lookback):
             continue

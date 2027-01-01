@@ -5,7 +5,7 @@ import statistics
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pandas as pd
 
@@ -26,6 +26,41 @@ class CompletePricesTests(unittest.TestCase):
         result = sr.fetch_complete_prices(["SPY", "XOP"], 63)
         pd.testing.assert_frame_equal(result, self.prices)
         fetch.assert_called_once_with(["SPY", "XOP"])
+
+    @patch("sector_rotation.fetch_prices")
+    def test_blank_last_row_recovered_by_date_and_symbol(self, fetch):
+        partial = self.prices.copy()
+        partial.iloc[-1] = float("nan")
+        fetch.side_effect = [partial, self.prices.iloc[-1:, ::-1]]
+        result = sr.fetch_complete_prices(["SPY", "XOP"], 63)
+        pd.testing.assert_frame_equal(result, self.prices)
+        self.assertEqual(fetch.call_args_list, [
+            call(["SPY", "XOP"]), call(["SPY", "XOP"], period="1d")
+        ])
+
+    @patch("sector_rotation.fetch_prices")
+    def test_single_day_retry_keeps_existing_quote(self, fetch):
+        partial = self.prices.copy()
+        partial.iloc[-1, 1] = float("nan")
+        latest = self.prices.tail(1).copy()
+        latest.iloc[0, 0] = 999.0
+        fetch.side_effect = [partial, latest]
+        result = sr.fetch_complete_prices(["SPY", "XOP"], 63)
+        pd.testing.assert_frame_equal(result, self.prices)
+        fetch.assert_called_with(["XOP"], period="1d")
+
+    @patch("sector_rotation.fetch_prices")
+    def test_wrong_session_and_bad_closes_cannot_pass_validation(self, fetch):
+        partial = self.prices.copy()
+        partial.iloc[-1, 0] = float("nan")
+        latest = self.prices[["SPY"]].tail(1)
+        for retry in (latest.shift(-1, freq="D"), latest.shift(1, freq="D"),
+                      latest * 0, -latest, latest * float("inf"),
+                      pd.DataFrame(), RuntimeError("provider unavailable")):
+            with self.subTest(retry=repr(retry)):
+                fetch.side_effect = [partial, retry, pd.DataFrame()]
+                with self.assertRaisesRegex(RuntimeError, "SPY"):
+                    sr.fetch_complete_prices(["SPY", "XOP"], 63)
 
     @patch("sector_rotation.fetch_prices")
     def test_missing_ticker_retried(self, fetch):
