@@ -310,6 +310,31 @@ def _forecast_inputs(prices: pd.DataFrame):
     return symbols, values
 
 
+def _summarize_forecasts(rows: list, one_hot: np.ndarray) -> dict:
+    """Score complete (target date, current, actual, forecasts) rows together."""
+    if not rows:
+        return {"samples": 0}
+    rotations = 0
+    metrics = {}
+    for _, current, actual, predictions in rows:
+        rotations += int(current != actual)
+        for name, (pick, probabilities) in predictions.items():
+            score = metrics.setdefault(name, {
+                "hits": 0, "brier": 0.0, "correct_rotations": 0, "false_rotations": 0,
+            })
+            score["hits"] += int(pick == actual)
+            score["brier"] += float(np.sum((probabilities - one_hot[actual]) ** 2))
+            score["correct_rotations"] += int(pick != current and pick == actual)
+            score["false_rotations"] += int(pick != current and actual == current)
+
+    for score in metrics.values():
+        score["brier"] = round(score["brier"] / len(rows), 6)
+    return {
+        "samples": len(rows), "first": rows[0][0], "last": rows[-1][0],
+        "rotations": rotations, "methods": metrics,
+    }
+
+
 def evaluate_leaders(prices: pd.DataFrame) -> dict:
     """Score rolling one-session forecasts on identical dates for all methods.
 
@@ -328,12 +353,7 @@ def evaluate_leaders(prices: pd.DataFrame) -> dict:
     leaders[first:][valid] = np.nanargmax(ratios[valid], axis=1)
     complete = np.isfinite(ratios).all(axis=1)
     one_hot = np.eye(len(symbols))
-    dates = []
-    rotations = 0
-    metrics = {
-        name: {"hits": 0, "brier": 0.0, "correct_rotations": 0, "false_rotations": 0}
-        for name in ("repeat", "markov", "unchanged_prices", "replay")
-    }
+    rows = []
 
     for target in range(max(first + 2, len(values) - TEST_SESSIONS), len(values)):
         history = values[:target]
@@ -353,24 +373,9 @@ def evaluate_leaders(prices: pd.DataFrame) -> dict:
             "unchanged_prices": (unchanged, one_hot[unchanged]),
             "replay": (votes.argmax(), votes / votes.sum()),
         }
-        actual = leaders[target]
-        dates.append(prices.index[target].date().isoformat())
-        rotations += int(current != actual)
-        for name, (pick, probabilities) in predictions.items():
-            score = metrics[name]
-            score["hits"] += int(pick == actual)
-            score["brier"] += float(np.sum((probabilities - one_hot[actual]) ** 2))
-            score["correct_rotations"] += int(pick != current and pick == actual)
-            score["false_rotations"] += int(pick != current and actual == current)
-
-    if not dates:
-        return {"samples": 0}
-    for score in metrics.values():
-        score["brier"] = round(score["brier"] / len(dates), 6)
-    return {
-        "samples": len(dates), "first": dates[0], "last": dates[-1],
-        "rotations": rotations, "methods": metrics,
-    }
+        date = prices.index[target].date().isoformat()
+        rows.append((date, current, leaders[target], predictions))
+    return _summarize_forecasts(rows, one_hot)
 
 
 def _build_leader_history(
@@ -447,22 +452,39 @@ def _closed_sessions(prices: pd.DataFrame, now=None) -> pd.DataFrame:
     return prices.loc[prices.index.date <= cutoff]
 
 
-def _select_forecast(prediction: dict, prices: pd.DataFrame) -> None:
-    """Keep the existing forecast unless replay clears the rolling benchmarks."""
-    scores = evaluate_leaders(prices)
-    prediction["evaluation"] = scores
+def _use_replay(scores: dict) -> bool:
     if scores["samples"] < 63:
-        return
+        return False
     methods = scores["methods"]
     replay = methods["replay"]
     for name in ("repeat", "markov", "unchanged_prices"):
         baseline = methods[name]
         if replay["hits"] < baseline["hits"] or replay["brier"] >= baseline["brier"]:
-            return
+            return False
+    return True
+
+
+def _select_forecast(prediction: dict, prices: pd.DataFrame, transition_row: dict) -> dict | None:
+    """Freeze both methods at the origin, even when replay stays in evaluation."""
+    prediction["evaluation"] = evaluate_leaders(prices)
     symbols, values = _forecast_inputs(prices)
     votes = _replay_next_leader(values)
     if votes is None:
-        return
+        return None
+    # Retain exact counts, including ETFs outside the three displayed picks.
+    # The Markov row will change as soon as we learn the next winner.
+    use_replay = _use_replay(prediction["evaluation"])
+    benchmarks = {
+        "published": "replay" if use_replay else "markov",
+        "unchanged_prices": symbols[(values[-1] / values[-ML_LOOKBACK]).argmax()],
+        "markov": {"pick": prediction["predicted_next"]["etf"], "counts": dict(transition_row)},
+        "replay": {
+            "pick": symbols[votes.argmax()],
+            "counts": {t: int(n) for t, n in zip(symbols, votes) if n},
+        },
+    }
+    if not use_replay:
+        return benchmarks
     total = int(votes.sum())
     top = [
         {
@@ -477,9 +499,48 @@ def _select_forecast(prediction: dict, prices: pd.DataFrame) -> None:
         "model": REPLAY_MODEL, "scenario_count": total,
         "predicted_next": top[0], "top_predictions": top,
     })
+    return benchmarks
 
 
-def _record_forecast(state: dict, prediction: dict, prices: pd.DataFrame) -> None:
+def _forward_comparison(results: list) -> dict:
+    """Compare only methods saved together before the target session opened."""
+    symbols = [t for t, _ in ETFS]
+    one_hot = np.eye(len(symbols))
+    rows = []
+    for result in results:
+        saved = result.get("benchmarks")
+        # Keep legacy or incomplete records in the headline accuracy only.
+        # Never reconstruct their probabilities from revised prices.
+        if not saved or saved.get("unchanged_prices") not in symbols:
+            continue
+        selected = saved.get("published")
+        if selected not in ("markov", "replay"):
+            continue
+        if saved.get(selected, {}).get("pick") != result["pick"]:
+            continue
+        current = symbols.index(result["current"])
+        flat = symbols.index(saved["unchanged_prices"])
+        predictions = {
+            "repeat": (current, one_hot[current]),
+            "unchanged_prices": (flat, one_hot[flat]),
+        }
+        for name in ("markov", "replay"):
+            method = saved.get(name, {})
+            weights = method.get("counts", {})
+            if method.get("pick") not in weights or not weights.keys() <= set(symbols):
+                break
+            if any(type(n) is not int or n <= 0 for n in weights.values()):
+                break
+            counts = np.array([weights.get(t, 0) for t in symbols])
+            predictions[name] = (symbols.index(method["pick"]), counts / counts.sum())
+        else:
+            predictions["published"] = predictions[selected]
+            rows.append((result["target"], current, symbols.index(result["actual"]), predictions))
+    return _summarize_forecasts(rows, one_hot)
+
+
+def _record_forecast(state: dict, prediction: dict, prices: pd.DataFrame,
+                     benchmarks: dict | None = None) -> None:
     """Score only a previously saved pick, against the immediately following row."""
     pending = state.get("pending_forecast")
     as_of = prediction["as_of"]
@@ -506,11 +567,14 @@ def _record_forecast(state: dict, prediction: dict, prices: pd.DataFrame) -> Non
             "model": prediction["model"], "pick": prediction["predicted_next"]["etf"],
             "current": prediction["current_leader"]["etf"],
         }
+        if benchmarks:
+            state["pending_forecast"]["benchmarks"] = benchmarks
     prediction["forward"] = {
         "samples": len(results),
         "hits": sum(r["pick"] == r["actual"] for r in results),
         "repeat_hits": sum(r["current"] == r["actual"] for r in results),
     }
+    prediction["forward_comparison"] = _forward_comparison(results)
 
 
 def _estimate_next_sector(
@@ -609,8 +673,8 @@ def _estimate_next_sector(
         "state_file": state_path,
     }
     if prices is not None:
-        _select_forecast(prediction, prices)
-        _record_forecast(state, prediction, prices)
+        benchmarks = _select_forecast(prediction, prices, transition_row)
+        _record_forecast(state, prediction, prices, benchmarks)
     _save_ml_state(state_path, state)
     return prediction
 
