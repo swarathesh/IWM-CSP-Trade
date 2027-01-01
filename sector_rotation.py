@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Sector Rotation Dashboard
-Mirrors the TradingView Pine Script — ranks 28 sector ETFs by 3-month
+Mirrors the TradingView Pine Script — ranks 32 sector ETFs by 3-month
 performance vs SPY and flags relative-strength new highs.
 Last triggered: 2026-05-06
 """
@@ -12,8 +12,9 @@ import math
 import sys
 from datetime import datetime, timedelta, timezone
 
-import yfinance as yf
+import numpy as np
 import pandas as pd
+import yfinance as yf
 
 # ── ETF universe ──────────────────────────────────────────────────────────
 ETFS = [
@@ -45,6 +46,10 @@ ETFS = [
     ("WCLD", "Cloud"),
     ("BUG",  "Cybersecurity"),
     ("ITB",  "Homebuilders"),
+    ("KRE",  "Regional Banks"),
+    ("XRT",  "Retail"),
+    ("XME",  "Metals & Mining"),
+    ("IYT",  "Transportation"),
 ]
 
 BENCHMARK = "SPY"
@@ -53,8 +58,8 @@ MODEL_VERSION = "markov-v1"
 ETF_TO_SECTOR = {ticker: sector for ticker, sector in ETFS}
 
 
-def fetch_prices(tickers: list[str], period: str = "1y") -> pd.DataFrame:
-    """Download adjusted close prices for all tickers in one batch."""
+def fetch_prices(tickers: list[str], period: str = "2y") -> pd.DataFrame:
+    """Get enough adjusted closes for 252 rolling 20-session volatility values."""
     raw = yf.download(tickers, period=period, auto_adjust=True, progress=False)
     if raw.empty:
         return pd.DataFrame()
@@ -100,6 +105,11 @@ def fetch_complete_prices(tickers: list[str], lookback: int) -> pd.DataFrame:
     missing = [ticker for ticker in tickers
                if not has_required_prices(prices, ticker, lookback)]
     if missing:
+        print(f"  Received {len(prices)} rows for {len(prices.columns)} symbols, "
+              f"need valid closes {lookback} sessions apart.")
+        if not prices.empty:
+            print(f"  Latest row: {prices.index[-1]}, "
+                  f"{prices.iloc[-1].count()} non-missing closes.")
         raise RuntimeError("Incomplete ranking prices; keeping previous snapshot: "
                            + ", ".join(missing))
     return prices
@@ -147,39 +157,28 @@ def compute_atr_pct(prices: pd.DataFrame, period: int = 14) -> pd.Series:
     return pd.Series(results)
 
 
-def compute_iv_rank(tickers):
+def compute_hv_rank(prices: pd.DataFrame) -> pd.Series:
+    """Rank 20-session historical volatility within its last 252 observations.
+
+    Use adjusted closes only. An incomplete latest window must not silently
+    substitute an older value. Annualization cancels in the range calculation.
     """
-    IV Rank: where current IV sits in its 1-year range.
-    Uses yfinance option chain implied volatility as a proxy.
-    Falls back to historical volatility rank if options data unavailable.
-    """
-    results = {}
-    for ticker in tickers:
-        try:
-            tk = yf.Ticker(ticker)
-            hist = tk.history(period="1y")
-            if hist.empty or len(hist) < 30:
-                results[ticker] = None
-                continue
-            # Historical volatility: 20-day rolling std of log returns, annualized
-            log_ret = (hist["Close"] / hist["Close"].shift(1)).apply(
-                lambda x: x if pd.isna(x) else __import__("math").log(x)
-            )
-            hv = log_ret.rolling(20).std() * (252 ** 0.5) * 100
-            hv = hv.dropna()
-            if len(hv) < 30:
-                results[ticker] = None
-                continue
-            current = hv.iloc[-1]
-            hi = hv.max()
-            lo = hv.min()
-            if hi == lo:
-                results[ticker] = 50.0
-            else:
-                results[ticker] = round(((current - lo) / (hi - lo)) * 100, 1)
-        except Exception:
-            results[ticker] = None
-    return results
+    window = 20
+    year = LOOKBACKS["1Y"]
+    if prices.empty:
+        return pd.Series(index=prices.columns, dtype=float)
+
+    closes = prices.tail(year + window)
+    valid = closes.where((closes > 0) & np.isfinite(closes))
+    returns = np.log(valid).diff()
+    hv = returns.rolling(window).std().tail(year)
+    low, high = hv.min(), hv.max()
+    spread = high - low
+    # Preserve the neutral midpoint for flat ranges, including rounding noise.
+    flat = spread.abs() < 1e-12
+    rank = 100 * (hv.iloc[-1] - low) / spread.mask(flat)
+    rank = rank.mask(flat, 50.0)
+    return rank.where((hv.count() >= 30) & hv.iloc[-1].notna()).round(1)
 
 
 def compute_rs_new_high(
@@ -237,7 +236,7 @@ def _build_leader_history(
     if len(frame) < perf_lookback + 2:
         return pd.DataFrame(columns=["leader_etf", "leader_sector"])
 
-    perf = frame.pct_change(perf_lookback) * 100
+    perf = frame.pct_change(perf_lookback, fill_method=None) * 100
     spy_perf = perf[benchmark_col]
     rel = pd.DataFrame(index=perf.index)
     for ticker in etf_tickers:
@@ -296,6 +295,11 @@ def _estimate_next_sector(leader_history: pd.DataFrame, state_path: str = MODEL_
         }
 
     state = _load_ml_state(state_path)
+    # Old winners may change when new ETFs enter the comparison. Rebuild once
+    # from the current history rather than combining incompatible counts.
+    universe = [ticker for ticker, _ in ETFS]
+    if state.get("universe") != universe or state.get("version") != MODEL_VERSION:
+        state = {"version": MODEL_VERSION, "universe": universe}
     counts = state.get("transition_counts", {})
     last_observed_date = state.get("last_observed_date")
     new_samples = 0
@@ -386,11 +390,12 @@ def build_dashboard(
     rs_flags = compute_rs_new_high(prices, BENCHMARK, rs_base_len, rs_new_high_len)
     rsi_values = compute_rsi(prices)
     atr_values = compute_atr_pct(prices)
-    leader_history = _build_leader_history(prices, BENCHMARK, perf_lookback=ML_LOOKBACK)
+    hv_ranks = compute_hv_rank(prices)
+    # Keep the model input to one trading year despite the longer download.
+    leader_history = _build_leader_history(
+        prices.tail(LOOKBACKS["1Y"]), BENCHMARK, perf_lookback=ML_LOOKBACK
+    )
     ml_prediction = _estimate_next_sector(leader_history, MODEL_STATE_PATH)
-
-    print("  Computing IV Rank (this takes a moment)...")
-    iv_ranks = compute_iv_rank([t for t, _ in ETFS])
 
     rows = []
     for ticker, sector in ETFS:
@@ -400,7 +405,7 @@ def build_dashboard(
             "RS New High": rs_flags.get(ticker, False),
             "RSI": rsi_values.get(ticker, float("nan")),
             "ATR %": atr_values.get(ticker, float("nan")),
-            "IV Rank": iv_ranks.get(ticker),
+            "HV Rank": hv_ranks.get(ticker),
         }
         for label in LOOKBACKS:
             row[f"{label} Perf %"] = round(all_perfs[label].get(ticker, float("nan")), 2)
@@ -457,16 +462,6 @@ def _colour_rsi(val):
     return f"{WHITE}{val:>5.1f}{RESET}"
 
 
-def _colour_iv_rank(val):
-    if val is None or pd.isna(val):
-        return f"{DIM}{'N/A':>5}{RESET}"
-    if val >= 60:
-        return f"{GREEN}{BOLD}{val:>5.1f}{RESET}"
-    if val <= 20:
-        return f"{RED}{val:>5.1f}{RESET}"
-    return f"{WHITE}{val:>5.1f}{RESET}"
-
-
 def print_table(df: pd.DataFrame, spy_perfs: dict, sort_label: str):
     """Pretty-print the dashboard to the terminal."""
     perf_col = f"{sort_label} Perf %"
@@ -474,7 +469,7 @@ def print_table(df: pd.DataFrame, spy_perfs: dict, sort_label: str):
 
     header = (
         f"{BOLD}{WHITE}{'Rank':>4}  {'ETF':<6} {'Sector':<16} {sort_label + ' Perf':>8}"
-        f"  {'RSI':>5}  {'IVR':>5}  {'ATR%':>5}  {'RS High':>9}{RESET}"
+        f"  {'RSI':>5}  {'HVR':>5}  {'ATR%':>5}  {'RS High':>9}{RESET}"
     )
     sep = f"{DIM}{'─' * 76}{RESET}"
 
@@ -496,13 +491,14 @@ def print_table(df: pd.DataFrame, spy_perfs: dict, sort_label: str):
     for rank, row in df.iterrows():
         perf_str = colour_perf(row[perf_col], spy_perf, rank)
         rsi_str = _colour_rsi(row.get("RSI"))
-        ivr_str = _colour_iv_rank(row.get("IV Rank"))
+        hvr = row.get("HV Rank")
+        hvr_str = f"{'N/A':>5}" if pd.isna(hvr) else f"{hvr:>5.1f}"
         atr_val = row.get("ATR %")
         atr_str = f"{DIM}{'N/A':>5}{RESET}" if pd.isna(atr_val) else f"{WHITE}{atr_val:>5.2f}{RESET}"
         rs_str = f"{GREEN}{BOLD}{'NEW HIGH':>9}{RESET}" if row["RS New High"] else f"{DIM}{'---':>9}{RESET}"
         print(
             f"  {WHITE}{rank:>4}{RESET}  {WHITE}{row['ETF']:<6}{RESET} {DIM}{row['Sector']:<16}{RESET}"
-            f" {perf_str}  {rsi_str}  {ivr_str}  {atr_str}  {rs_str}"
+            f" {perf_str}  {rsi_str}  {hvr_str}  {atr_str}  {rs_str}"
         )
 
     print()
@@ -513,7 +509,7 @@ def _build_payload(df: pd.DataFrame, spy_perfs: dict, ml_prediction: dict) -> di
     for rank, row in df.iterrows():
         rsi_val = row.get("RSI")
         atr_val = row.get("ATR %")
-        ivr_val = row.get("IV Rank")
+        hvr_val = row.get("HV Rank")
         entry = {
             "rank": rank,
             "etf": row["ETF"],
@@ -521,7 +517,7 @@ def _build_payload(df: pd.DataFrame, spy_perfs: dict, ml_prediction: dict) -> di
             "rs_new_high": bool(row["RS New High"]),
             "rsi": None if pd.isna(rsi_val) else rsi_val,
             "atr_pct": None if pd.isna(atr_val) else atr_val,
-            "iv_rank": None if (ivr_val is None or pd.isna(ivr_val)) else ivr_val,
+            "hv_rank": None if pd.isna(hvr_val) else hvr_val,
         }
         for label in LOOKBACKS:
             val = row.get(f"{label} Perf %")
