@@ -1,0 +1,90 @@
+{
+  "version": "markov-v1",
+  "universe": [
+    "SMH",
+    "XSD",
+    "SOXX",
+    "XLK",
+    "IGV",
+    "XBI",
+    "XLE",
+    "XOP",
+    "XLI",
+    "XAR",
+    "XLF",
+    "XLV",
+    "XLY",
+    "XLP",
+    "XLU",
+    "XLC",
+    "XLB",
+    "XLRE",
+    "URA",
+    "GDX",
+    "IWM",
+    "TAN",
+    "AIQ",
+    "UFO",
+    "MARS",
+    "WCLD",
+    "BUG",
+    "ITB",
+    "KRE",
+    "XRT",
+    "XME",
+    "IYT"
+  ],
+  "transition_counts": {
+    "XOP": {
+      "XOP": 12,
+      "SOXX": 2,
+      "XSD": 1
+    },
+    "SOXX": {
+      "XOP": 1,
+      "XSD": 3,
+      "SOXX": 6
+    },
+    "XSD": {
+      "XSD": 38,
+      "XOP": 1,
+      "SOXX": 2,
+      "BUG": 1
+    },
+    "BUG": {
+      "BUG": 54,
+      "WCLD": 1,
+      "XLE": 1,
+      "XLP": 1
+    },
+    "WCLD": {
+      "WCLD": 39,
+      "XBI": 2,
+      "GDX": 1,
+      "BUG": 1,
+      "XLV": 1
+    },
+    "XBI": {
+      "XBI": 3,
+      "WCLD": 1,
+      "GDX": 1
+    },
+    "GDX": {
+      "GDX": 1,
+      "WCLD": 2
+    },
+    "XLE": {
+      "XLE": 1,
+      "WCLD": 1
+    },
+    "XLV": {
+      "XLV": 7,
+      "XLP": 1
+    },
+    "XLP": {
+      "BUG": 2
+    }
+  },
+  "last_observed_date": "2026-12-31",
+  "updated_at": "2027-01-01T01:58:29.730254Z"
+}
