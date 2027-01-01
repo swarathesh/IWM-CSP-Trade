@@ -11,6 +11,7 @@ import json
 import math
 import sys
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -434,10 +435,91 @@ def _save_ml_state(path: str, state: dict) -> None:
         json.dump(state, f, indent=2)
 
 
-def _estimate_next_sector(leader_history: pd.DataFrame, state_path: str = MODEL_STATE_PATH) -> dict:
+REPLAY_MODEL = "joint-replay-v1"
+
+
+def _closed_sessions(prices: pd.DataFrame, now=None) -> pd.DataFrame:
+    """Keep intraday quotes on the dashboard, out of daily outcomes and training."""
+    eastern = ZoneInfo("America/New_York")
+    now = (now or datetime.now(timezone.utc)).astimezone(eastern)
+    # Conservative on early-close days. Allow 15 minutes for delayed quotes.
+    cutoff = now.date() if (now.hour, now.minute) >= (16, 15) else now.date() - timedelta(days=1)
+    return prices.loc[prices.index.date <= cutoff]
+
+
+def _select_forecast(prediction: dict, prices: pd.DataFrame) -> None:
+    """Keep the existing forecast unless replay clears the rolling benchmarks."""
+    scores = evaluate_leaders(prices)
+    prediction["evaluation"] = scores
+    if scores["samples"] < 63:
+        return
+    methods = scores["methods"]
+    replay = methods["replay"]
+    for name in ("repeat", "markov", "unchanged_prices"):
+        baseline = methods[name]
+        if replay["hits"] < baseline["hits"] or replay["brier"] >= baseline["brier"]:
+            return
+    symbols, values = _forecast_inputs(prices)
+    votes = _replay_next_leader(values)
+    if votes is None:
+        return
+    total = int(votes.sum())
+    top = [
+        {
+            "etf": symbols[i],
+            "sector": ETF_TO_SECTOR.get(symbols[i], symbols[i]),
+            "scenario_wins": int(votes[i]),
+            "probability": round(100 * int(votes[i]) / total, 2),
+        }
+        for i in np.argsort(-votes, kind="stable")[:3] if votes[i] > 0
+    ]
+    prediction.update({
+        "model": REPLAY_MODEL, "scenario_count": total,
+        "predicted_next": top[0], "top_predictions": top,
+    })
+
+
+def _record_forecast(state: dict, prediction: dict, prices: pd.DataFrame) -> None:
+    """Score only a previously saved pick, against the immediately following row."""
+    pending = state.get("pending_forecast")
+    as_of = prediction["as_of"]
+    results = state.setdefault("forecast_results", [])
+    if pending and pending["as_of"] < as_of:
+        dates = prices.index.strftime("%Y-%m-%d").tolist()
+        if pending["as_of"] in dates:
+            target = dates.index(pending["as_of"]) + 1
+            _, values = _forecast_inputs(prices)
+            start = target - ML_LOOKBACK
+            # Avoid backfilling a "live" success if the feed was stale when
+            # the pick was issued. Only score forecasts made before the open.
+            issued = datetime.fromisoformat(pending["issued_at"]).astimezone(ZoneInfo("America/New_York"))
+            before_open = (issued.date(), issued.hour, issued.minute) < (prices.index[target].date(), 9, 30)
+            if before_open and start >= 0 and np.isfinite(values[[start, target]]).all():
+                winner = int((values[target] / values[start]).argmax())
+                results.append({
+                    **pending, "target": dates[target], "actual": ETFS[winner][0]
+                })
+                del results[:-252]
+    if not pending or pending["as_of"] < as_of:
+        state["pending_forecast"] = {
+            "as_of": as_of, "issued_at": state["updated_at"],
+            "model": prediction["model"], "pick": prediction["predicted_next"]["etf"],
+            "current": prediction["current_leader"]["etf"],
+        }
+    prediction["forward"] = {
+        "samples": len(results),
+        "hits": sum(r["pick"] == r["actual"] for r in results),
+        "repeat_hits": sum(r["current"] == r["actual"] for r in results),
+    }
+
+
+def _estimate_next_sector(
+    leader_history: pd.DataFrame, state_path: str = MODEL_STATE_PATH, *,
+    prices: pd.DataFrame | None = None,
+) -> dict:
     """
-    Learn transition probabilities between top sectors and predict next leader.
-    Uses an online Markov transition model that is updated each script run.
+    Maintain the Markov baseline and issue a next-session leader forecast.
+    Replay replaces the baseline only after the rolling comparison passes.
     """
     if leader_history.empty or len(leader_history) < 2:
         return {
@@ -459,6 +541,9 @@ def _estimate_next_sector(leader_history: pd.DataFrame, state_path: str = MODEL_
     leaders = leader_history["leader_etf"].tolist()
     dates = [idx.strftime("%Y-%m-%d") for idx in leader_history.index]
 
+    if last_observed_date and dates[-1] < last_observed_date:
+        raise RuntimeError("Forecast prices are older than the last saved observation")
+
     for i in range(1, len(leaders)):
         current_date = dates[i]
         if last_observed_date and current_date <= last_observed_date:
@@ -473,7 +558,6 @@ def _estimate_next_sector(leader_history: pd.DataFrame, state_path: str = MODEL_
     state["transition_counts"] = counts
     state["last_observed_date"] = dates[-1]
     state["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    _save_ml_state(state_path, state)
 
     current_leader = leaders[-1]
     current_sector = ETF_TO_SECTOR.get(current_leader, current_leader)
@@ -512,8 +596,9 @@ def _estimate_next_sector(leader_history: pd.DataFrame, state_path: str = MODEL_
         count for row in counts.values() for count in row.values()
     )
 
-    return {
+    prediction = {
         "model": MODEL_VERSION,
+        "as_of": dates[-1],
         "status": "ok",
         "lookback_days": ML_LOOKBACK,
         "current_leader": {"etf": current_leader, "sector": current_sector},
@@ -523,6 +608,11 @@ def _estimate_next_sector(leader_history: pd.DataFrame, state_path: str = MODEL_
         "total_samples": int(total_samples),
         "state_file": state_path,
     }
+    if prices is not None:
+        _select_forecast(prediction, prices)
+        _record_forecast(state, prediction, prices)
+    _save_ml_state(state_path, state)
+    return prediction
 
 
 def build_dashboard(
@@ -543,12 +633,17 @@ def build_dashboard(
     rsi_values = compute_rsi(prices)
     atr_values = compute_atr_pct(prices)
     hv_ranks = compute_hv_rank(prices)
-    # Keep the model input to one trading year despite the longer download.
-    leader_history = _build_leader_history(
-        prices.tail(LOOKBACKS["1Y"]), BENCHMARK, perf_lookback=ML_LOOKBACK
-    )
-    ml_prediction = _estimate_next_sector(leader_history, MODEL_STATE_PATH)
-    ml_prediction["evaluation"] = evaluate_leaders(prices)
+    closed = _closed_sessions(prices)
+    if all(has_required_prices(closed, ticker, ML_LOOKBACK) for ticker in tickers):
+        leader_history = _build_leader_history(
+            closed.tail(LOOKBACKS["1Y"]), BENCHMARK, perf_lookback=ML_LOOKBACK
+        )
+        ml_prediction = _estimate_next_sector(leader_history, MODEL_STATE_PATH, prices=closed)
+    else:
+        ml_prediction = {
+            "status": "insufficient_data",
+            "message": "Waiting for complete closing prices for the 63-session ranking.",
+        }
 
     rows = []
     for ticker, sector in ETFS:
@@ -727,16 +822,17 @@ def main():
     )
 
     print_table(df, spy_perfs, sort_label)
-    print("  Walk-forward results", json.dumps(ml_prediction["evaluation"]))
     if ml_prediction.get("status") == "ok":
+        print("  Walk-forward results", json.dumps(ml_prediction["evaluation"]))
         next_pick = ml_prediction.get("predicted_next", {})
         current = ml_prediction.get("current_leader", {})
-        print(
-            "  ML Prediction:",
-            f"{current.get('etf', 'N/A')} → {next_pick.get('etf', 'N/A')}",
-            f"({next_pick.get('probability', 0):.2f}% confidence,",
-            f"{ml_prediction.get('total_samples', 0)} learned transitions)",
+        support = (
+            f"{next_pick['scenario_wins']}/{ml_prediction['scenario_count']} historical scenarios"
+            if "scenario_wins" in next_pick
+            else f"{next_pick['probability']:.2f}% historical transition frequency"
         )
+        print(f"  Next session's 63-day leader as of {ml_prediction['as_of']}: "
+              f"{current['etf']} → {next_pick['etf']} ({support})")
     else:
         print(f"  ML Prediction: {ml_prediction.get('message', 'Not available')}")
 

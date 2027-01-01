@@ -10,6 +10,8 @@ on:
     - cron: '40 14 * * 1-5'
     - cron: '40 15 * * 1-5'
     - cron: '40 16 * * 1-5'
+    # Publish the next-session pick after the close (16:30 EST / 17:30 EDT).
+    - cron: '30 21 * * 1-5'
   workflow_dispatch: # allow manual trigger
   push:
     branches:

@@ -231,6 +231,83 @@ class LeaderEvaluationTests(unittest.TestCase):
         winner, probs = sr._markov_forecast([0, 0, 0, 1], 2)
         self.assertEqual((winner, probs.tolist()), (0, [2/3, 1/3]))
 
+    def test_closed_session_cutoff_observes_new_york_daylight_time(self):
+        for day, hour in (("2026-01-15", 21), ("2026-07-15", 20)):
+            prices = pd.DataFrame({"KRE": [100, 101]}, index=pd.bdate_range(end=day, periods=2))
+            cutoff = pd.Timestamp(f"{day} {hour}:15:00", tz="UTC")
+            self.assertEqual(len(sr._closed_sessions(prices, cutoff - pd.Timedelta(minutes=1))), 1)
+            self.assertEqual(len(sr._closed_sessions(prices, cutoff)), 2)
+
+    @patch("sector_rotation.evaluate_leaders")
+    def test_promotion_requires_support_and_comparable_accuracy(self, evaluate):
+        for samples, hits, loss, expected in (
+            (62, 50, 0.15, False), (63, 49, 0.15, False),
+            (63, 51, 0.25, False), (63, 50, 0.15, True),
+        ):
+            with self.subTest(samples=samples, hits=hits, loss=loss):
+                evaluate.return_value = {"samples": samples, "methods": {
+                    "replay": {"hits": hits, "brier": loss},
+                    "markov": {"hits": 45, "brier": 0.30},
+                    "repeat": {"hits": 47, "brier": 0.28},
+                    "unchanged_prices": {"hits": 50, "brier": 0.25},
+                }}
+                pick = {"model": sr.MODEL_VERSION}
+                sr._select_forecast(pick, self.prices)
+                self.assertEqual(pick["model"] == sr.REPLAY_MODEL, expected)
+                if expected:
+                    self.assertEqual(pick["scenario_count"], 63)
+                    self.assertEqual(pick["predicted_next"]["scenario_wins"], 63)
+                    self.assertEqual(pick["predicted_next"]["etf"], "KRE")
+
+    def test_record_only_scores_saved_picks_once_on_immediate_next_session(self):
+        prices = self.prices.copy()
+        prices.iloc[-2, 1] = 110.0  # XRT wins the next session, KRE the one after.
+        state = {"updated_at": "2026-01-01T23:00:00Z"}
+        first = {"model": sr.REPLAY_MODEL, "current_leader": {"etf": "KRE"},
+                 "as_of": str(prices.index[-3].date()), "predicted_next": {"etf": "XRT"}}
+        sr._record_forecast(state, first, prices.iloc[:-2])
+        self.assertEqual(first["forward"]["samples"], 0)
+        sr._record_forecast(state, first, prices.iloc[:-2])
+        self.assertEqual(first["forward"]["samples"], 0)
+        later = {**first, "as_of": str(prices.index[-1].date())}
+        sr._record_forecast(state, later, prices)
+        sr._record_forecast(state, later, prices)
+        self.assertEqual(later["forward"], {"samples": 1, "hits": 1, "repeat_hits": 0})
+        self.assertEqual(state["forecast_results"][0]["target"], str(prices.index[-2].date()))
+
+    def test_no_forward_score_for_an_incomplete_target(self):
+        prices = self.prices.copy()
+        prices.iloc[-2, 0] = float("nan")
+        state = {"updated_at": "2026-01-01T23:00:00Z",
+                 "pending_forecast": {"as_of": str(prices.index[-3].date()),
+                                      "issued_at": "2026-01-01T23:00:00Z"}}
+        prediction = {"as_of": str(prices.index[-1].date()), "model": sr.REPLAY_MODEL,
+                      "current_leader": {"etf": "KRE"}, "predicted_next": {"etf": "KRE"}}
+        sr._record_forecast(state, prediction, prices)
+        self.assertEqual(prediction["forward"]["samples"], 0)
+
+    def test_stale_feed_or_intraday_pick_does_not_inflate_forward_record(self):
+        target = self.prices.index[-1].date()
+        state = {"updated_at": f"{target}T22:00:00Z",
+                 "pending_forecast": {"as_of": str(self.prices.index[-2].date()),
+                                      "issued_at": f"{target}T16:00:00Z"}}
+        prediction = {"as_of": str(target), "model": sr.REPLAY_MODEL,
+                      "current_leader": {"etf": "KRE"}, "predicted_next": {"etf": "KRE"}}
+        sr._record_forecast(state, prediction, self.prices)
+        self.assertEqual(prediction["forward"]["samples"], 0)
+
+    def test_older_snapshot_preserves_model_and_pending_pick(self):
+        history = pd.DataFrame({"leader_etf": ["KRE", "KRE", "XRT"]},
+                               index=self.prices.index[-3:])
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "model.json")
+            sr._estimate_next_sector(history, path, prices=self.prices)
+            state = sr._load_ml_state(path)
+            self.assertIn("pending_forecast", state)
+            with self.assertRaisesRegex(RuntimeError, "older"):
+                sr._estimate_next_sector(history.iloc[:-1], path, prices=self.prices.iloc[:-1])
+            self.assertEqual(sr._load_ml_state(path), state)
+
 
 if __name__ == "__main__":
     unittest.main()
