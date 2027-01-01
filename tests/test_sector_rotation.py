@@ -1,12 +1,15 @@
 import json
 import math
 import re
+import shutil
 import statistics
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
+import numpy as np
 import pandas as pd
 
 import sector_rotation as sr
@@ -251,9 +254,12 @@ class LeaderEvaluationTests(unittest.TestCase):
                     "repeat": {"hits": 47, "brier": 0.28},
                     "unchanged_prices": {"hits": 50, "brier": 0.25},
                 }}
-                pick = {"model": sr.MODEL_VERSION}
-                sr._select_forecast(pick, self.prices)
+                pick = {"model": sr.MODEL_VERSION, "predicted_next": {"etf": "XRT"}}
+                saved = sr._select_forecast(pick, self.prices, {"XRT": 2})
                 self.assertEqual(pick["model"] == sr.REPLAY_MODEL, expected)
+                self.assertEqual(saved["published"], "replay" if expected else "markov")
+                self.assertEqual(saved["markov"]["pick"], "XRT")
+                self.assertEqual(saved["replay"]["pick"], "KRE")
                 if expected:
                     self.assertEqual(pick["scenario_count"], 63)
                     self.assertEqual(pick["predicted_next"]["scenario_wins"], 63)
@@ -267,13 +273,79 @@ class LeaderEvaluationTests(unittest.TestCase):
                  "as_of": str(prices.index[-3].date()), "predicted_next": {"etf": "XRT"}}
         sr._record_forecast(state, first, prices.iloc[:-2])
         self.assertEqual(first["forward"]["samples"], 0)
-        sr._record_forecast(state, first, prices.iloc[:-2])
+        # A rerun after upgrading must not backfill a legacy forecast.
+        sr._record_forecast(state, first, prices.iloc[:-2], {"unchanged_prices": "XRT"})
+        self.assertNotIn("benchmarks", state["pending_forecast"])
         self.assertEqual(first["forward"]["samples"], 0)
         later = {**first, "as_of": str(prices.index[-1].date())}
         sr._record_forecast(state, later, prices)
         sr._record_forecast(state, later, prices)
         self.assertEqual(later["forward"], {"samples": 1, "hits": 1, "repeat_hits": 0})
+        self.assertEqual(later["forward_comparison"], {"samples": 0})
         self.assertEqual(state["forecast_results"][0]["target"], str(prices.index[-2].date()))
+
+    def test_forward_scores_frozen_methods_across_model_switch_and_reruns(self):
+        prices = self.prices.tail(66).copy()
+        prices.iloc[0, 0], prices.iloc[1, 0] = 50, 110  # KRE falls behind on roll.
+        prices.iloc[-1, 1] = 150  # XRT stays first despite a flat-price switch.
+        state = {}
+
+        def issue(n, current, counts, replay):
+            prefix = prices.iloc[:n]
+            date = str(prefix.index[-1].date())
+            state["updated_at"] = date + "T22:00:00Z"
+            forecast = {"as_of": date, "model": sr.MODEL_VERSION,
+                        "current_leader": {"etf": current},
+                        "predicted_next": {"etf": max(counts, key=counts.get)}}
+            with patch.object(sr, "_use_replay", return_value=replay):
+                saved = sr._select_forecast(forecast, prefix, counts)
+            sr._record_forecast(state, forecast, prefix, saved)
+            return forecast["forward_comparison"]
+
+        counts = {"KRE": 3, "XRT": 1}
+        self.assertEqual(issue(64, "KRE", counts, True), {"samples": 0})
+        counts["XRT"] = 99
+        issue(64, "KRE", counts, False)  # Same origin, different model.
+        first = issue(65, "XRT", {"XRT": 1, "KRE": 1}, False)
+        self.assertEqual(first["methods"]["markov"]["brier"], 1.125)
+        self.assertEqual(first["methods"]["published"]["brier"], round(2 / 63**2, 6))
+        state = json.loads(json.dumps(state, sort_keys=True))  # Preserve tie picks.
+        comparison = issue(66, "XRT", counts, True)
+        self.assertEqual(issue(66, "XRT", counts, True), comparison)
+        self.assertEqual(comparison["samples"], 2)
+        self.assertEqual(comparison["rotations"], 1)
+        self.assertEqual(comparison["first"], str(prices.index[-2].date()))
+        self.assertEqual(comparison["last"], str(prices.index[-1].date()))
+        methods = comparison["methods"]
+        self.assertEqual(methods["published"], {
+            "hits": 2, "correct_rotations": 1, "false_rotations": 0,
+            "brier": round((2 / 63**2 + 0.5) / 2, 6),
+        })
+        self.assertEqual(methods["unchanged_prices"], {
+            "hits": 1, "correct_rotations": 1, "false_rotations": 1, "brier": 1.0,
+        })
+        self.assertEqual(methods["repeat"]["hits"], 1)
+        self.assertEqual(methods["replay"]["hits"], 1)
+        self.assertEqual(methods["markov"]["hits"], 1)
+        del state["forecast_results"][0]["benchmarks"]["markov"]
+        self.assertEqual(issue(66, "XRT", counts, True)["samples"], 1)
+
+    def test_brier_includes_fourth_place_and_uses_exact_scenario_counts(self):
+        symbols = ["KRE", "XRT", "XME", "IYT"]
+        prices = self.prices.tail(64).assign(XME=100.0, IYT=100.0)
+        forecast = {"predicted_next": {"etf": "KRE"}}
+        with (
+            patch.object(sr, "ETFS", [(t, t) for t in symbols]),
+            patch.object(sr, "_use_replay", return_value=True),
+            patch.object(sr, "_replay_next_leader", return_value=np.array([30, 20, 10, 3])),
+        ):
+            saved = sr._select_forecast(forecast, prices, dict.fromkeys(symbols, 1))
+            self.assertEqual(len(forecast["top_predictions"]), 3)
+            result = {"current": "KRE", "pick": "KRE", "actual": "IYT",
+                      "target": "2026-05-01", "benchmarks": saved}
+            scores = sr._forward_comparison([result])["methods"]
+            self.assertEqual(scores["markov"]["brier"], 0.75)
+            self.assertEqual(scores["published"]["brier"], round(5000 / 63**2, 6))
 
     def test_no_forward_score_for_an_incomplete_target(self):
         prices = self.prices.copy()
@@ -307,6 +379,39 @@ class LeaderEvaluationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "older"):
                 sr._estimate_next_sector(history.iloc[:-1], path, prices=self.prices.iloc[:-1])
             self.assertEqual(sr._load_ml_state(path), state)
+
+
+class ForecastDisplayTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Requires Google Chrome")
+    def test_published_comparison_uses_its_own_sample_and_highlight(self):
+        # Exercise only the dashboard renderer, without loading remote scripts or prices.
+        html = (Path(__file__).resolve().parents[1] / "index.html").read_text()
+        renderer = html[html.index("function renderSectorPrediction"):html.index("// Boot")]
+        row = {"hits": 2, "correct_rotations": 1, "false_rotations": 0, "brier": 0.1234}
+        scores = {"samples": 3, "first": "2026-08-03", "last": "2026-08-05", "rotations": 1,
+                  "methods": dict.fromkeys(["replay", "markov", "unchanged_prices", "repeat"], row)}
+        prediction = {
+            "status": "ok", "current_leader": {"etf": "KRE"},
+            "predicted_next": {"etf": "XRT", "sector": "Retail"},
+            "evaluation": {**scores, "samples": 10},
+            "forward": {"samples": 4, "hits": 3, "repeat_hits": 2},
+            "forward_comparison": {**scores, "methods": {**scores["methods"], "published": row}},
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder) / "forecast.html"
+            page.write_text('<meta charset="utf-8"><div id="srPredictionWrap"></div>'
+                            f'<script>{renderer}\nrenderSectorPrediction({json.dumps(prediction)});'
+                            'document.currentScript.remove()</script>')
+            output = subprocess.run([
+                "google-chrome", "--headless", "--disable-background-networking",
+                f"--user-data-dir={folder}/profile", "--dump-dom", page.as_uri(),
+            ], capture_output=True, text=True, check=True, timeout=30).stdout
+        self.assertIn("2/10 · 20.0%", output)
+        self.assertIn("3/4 correct", output)
+        self.assertIn('class="sr-selected"><td>Published pick</td>', output)
+        self.assertEqual(output.count("2/3 · 66.7%"), 5)
+        self.assertIn("<td>0.123</td>", output)
+        self.assertNotRegex(output, "undefined|NaN")
 
 
 if __name__ == "__main__":

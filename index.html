@@ -370,7 +370,7 @@
     .sr-prediction-main { font-size: 13px; font-weight: 700; color: var(--blue); margin-bottom: 8px; }
     .sr-prediction-meta { font-size: 11px; color: var(--muted); margin-bottom: 8px; }
     .sr-prediction-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-    .sr-prediction-meta + h4 { margin-top: 16px; }
+    .sr-prediction-meta + h4, .sr-forward + h4 { margin-top: 16px; }
     .sr-scores { width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 8px;
       white-space: nowrap; font-variant-numeric: tabular-nums; }
     .sr-scores th, .sr-scores td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--border); }
@@ -2520,31 +2520,34 @@ function renderSectorPrediction(prediction) {
   const current = prediction.current_leader;
   const next = prediction.predicted_next;
   const replay = prediction.scenario_count > 0;
-  const scores = prediction.evaluation;
   const live = prediction.forward;
   const picks = (prediction.top_predictions || []).map(p => {
     const support = replay ? `${p.scenario_wins}/${prediction.scenario_count} replays`
       : `${Number(p.probability).toFixed(1)}% historical frequency`;
     return `<span class="sr-prediction-pill">${p.etf} · ${support}</span>`;
   }).join('');
-  let comparison = '';
-  if (scores?.samples && scores.methods) {
-    const names = { replay: 'Historical replay', unchanged_prices: 'Flat prices',
+  function comparison(scores, forward = false) {
+    if (!scores?.samples || !scores.methods) return '';
+    const title = forward ? 'Published vs benchmarks' : 'Walk-forward test';
+    const highlight = forward ? 'published' : (replay ? 'replay' : 'markov');
+    const names = { ...(forward ? { published: 'Published pick' } : {}),
+      replay: 'Historical replay', unchanged_prices: 'Flat prices',
       repeat: 'Repeat leader', markov: 'Markov' };
     const rows = Object.entries(names).map(([key, name]) => {
       const s = scores.methods[key];
-      const selected = key === (replay ? 'replay' : 'markov');
-      return `<tr class="${selected ? 'sr-selected' : ''}"><td>${name}</td>
+      return `<tr class="${key === highlight ? 'sr-selected' : ''}"><td>${name}</td>
         <td>${s.hits}/${scores.samples} · ${(100 * s.hits / scores.samples).toFixed(1)}%</td>
         <td>${scores.rotations ? s.correct_rotations + '/' + scores.rotations : '—'}</td>
         <td>${s.false_rotations}</td><td>${s.brier.toFixed(3)}</td></tr>`;
     }).join('');
-    comparison = `<h4>Walk-forward test · ${scores.first} to ${scores.last}</h4>
-      <div style="overflow-x:auto"><table class="sr-scores" aria-label="Historical leadership forecast comparison">
+    return `<h4>${title} · ${scores.first} to ${scores.last}</h4>
+      <div style="overflow-x:auto"><table class="sr-scores" aria-label="${title}">
         <thead><tr><th>Method</th><th>Correct</th><th>Changes caught</th><th>False changes</th>
         <th title="Mean squared error across the full set of leader probabilities">Brier loss</th></tr></thead>
         <tbody>${rows}</tbody></table></div>
-      <div class="sr-prediction-meta">Lower Brier loss means smaller probability errors. Each method was tested separately on the same sessions using today's ETF list.</div>`;
+      <div class="sr-prediction-meta">${forward
+        ? 'Only sessions with all forecasts saved before the open are compared. Earlier picks still count toward overall accuracy.'
+        : "Each method was tested on the same past sessions using today's ETF list."}</div>`;
   }
   const record = live?.samples
     ? `Published picks · ${live.hits}/${live.samples} correct · Repeating the leader scored ${live.repeat_hits}/${live.samples}`
@@ -2557,8 +2560,11 @@ function renderSectorPrediction(prediction) {
       ? 'Each replay applies one past day of ETF moves together and advances the ranking window.'
       : 'Markov estimates use the frequency of past leader transitions.'}
       This forecasts rank. An ETF can stay first while losing value.</div>
-    ${comparison}
+    <div class="sr-prediction-meta">Flat prices advance the 63-session window with each ETF at its last close.
+      False changes count calls for a switch when the leader stayed first. Lower Brier loss means smaller probability errors.</div>
+    ${comparison(prediction.evaluation)}
     <div class="sr-forward">${record}</div>
+    ${comparison(prediction.forward_comparison, true)}
   </div>`;
 }
 
