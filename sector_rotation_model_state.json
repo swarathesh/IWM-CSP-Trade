@@ -86,5 +86,13 @@
     }
   },
   "last_observed_date": "2026-12-31",
-  "updated_at": "2027-01-01T02:14:10.263388Z"
+  "updated_at": "2027-01-01T02:18:52.532964Z",
+  "forecast_results": [],
+  "pending_forecast": {
+    "as_of": "2026-12-31",
+    "issued_at": "2027-01-01T02:18:52.532964Z",
+    "model": "joint-replay-v1",
+    "pick": "BUG",
+    "current": "BUG"
+  }
 }
