@@ -177,5 +177,60 @@ class HistoricalVolatilityTests(unittest.TestCase):
         self.assertNotIn("iv_rank", rows["IWM"])
 
 
+@patch.object(sr, "ETFS", [("KRE", "Banks"), ("XRT", "Retail")])
+class LeaderEvaluationTests(unittest.TestCase):
+    def setUp(self):
+        dates = pd.bdate_range("2025-01-02", periods=320)
+        self.prices = pd.DataFrame({"KRE": 100.0, "XRT": 100.0}, index=dates)
+
+    def test_rolls_off_the_old_denominator_before_replaying(self):
+        # KRE leads today only because its old low falls out tomorrow.
+        history = self.prices.tail(64).to_numpy(copy=True)
+        history[0, 0] = 50
+        history[1, 0] = 110
+        votes = sr._replay_next_leader(history)
+        self.assertEqual(votes.tolist(), [1, 62])
+
+    def test_joint_moves_preserve_correlation_and_skip_missing_days(self):
+        history = self.prices.tail(64).to_numpy(copy=True)
+        history[10] *= 1.5
+        history[30, 0] = float("nan")
+        history[-1, 1] = 101
+        self.assertEqual(sr._replay_next_leader(history).tolist(), [0, 61])
+        history[4:40, 0] = float("nan")
+        self.assertIsNone(sr._replay_next_leader(history))
+
+    def test_target_shock_cannot_change_its_own_forecast(self):
+        # The only scored day changes winner. The forecasts must still assign
+        # all mass to KRE, for a full multiclass Brier loss of two.
+        prices = self.prices.tail(66).copy()
+        prices.iloc[-1, 1] = 300.0
+        result = sr.evaluate_leaders(prices)
+        self.assertEqual(result["samples"], 1)
+        self.assertEqual(result["rotations"], 1)
+        for scores in result["methods"].values():
+            self.assertEqual(scores["hits"], 0)
+            self.assertEqual(scores["brier"], 2.0)
+
+    def test_common_evaluation_dates_and_no_saved_state(self):
+        self.prices.iloc[-1, 1] = float("nan")
+        with patch.object(sr, "_load_ml_state", side_effect=AssertionError):
+            result = sr.evaluate_leaders(self.prices)
+        self.assertEqual(result["samples"], 125)
+        self.assertEqual(result["last"], self.prices.index[-2].date().isoformat())
+        for scores in result["methods"].values():
+            self.assertEqual(scores["hits"], 125)
+            self.assertEqual(scores["brier"], 0.0)
+        self.assertEqual(sr.evaluate_leaders(self.prices[["KRE"]]), {"samples": 0})
+        with self.assertRaises(ValueError):
+            sr.evaluate_leaders(self.prices.iloc[::-1])
+
+    def test_markov_uses_conditional_counts_and_unseen_leader_fallback(self):
+        winner, probs = sr._markov_forecast([1, 0, 1, 0, 0, 1], 2)
+        self.assertEqual((winner, probs.tolist()), (0, [1.0, 0.0]))
+        winner, probs = sr._markov_forecast([0, 0, 0, 1], 2)
+        self.assertEqual((winner, probs.tolist()), (0, [2/3, 1/3]))
+
+
 if __name__ == "__main__":
     unittest.main()
